@@ -1,0 +1,57 @@
+== Camel Example Entity Versus SQL
+
+This example runs one scenario twice on the same tables: with entities, using the JPA component and EclipseLink 5.0, and
+with discrete statements, using the SQL component. It shows what the entity model does for a route, what the route must
+do itself without one, and where the statements are the better choice.
+
+An order owns its lines, and each line owns its allocations to warehouses. The customer of an order is only referenced.
+
+[cols="1,2,2",options="header"]
+|===
+|Scenario |`EntityRoutes` |`SqlRoutes`
+|Save an order document in which lines were changed, added and removed
+|`merge` finds the changes
+|A version check, then a delete, update and insert for each table, in the order of the foreign keys
+|Read all orders with their customer, lines and allocations
+|The named query `orders.full`, with a hint for each relationship
+|Three queries, and code that builds the orders from the rows
+|List the orders with their customer
+|The named query `orders.withCustomer`
+|A query
+|===
+
+=== Build and run
+
+The example is not a module of the Camel build. Build what it needs first, with JDK 21 and Maven 3.9.12 or later, from
+the root of the repository:
+
+----
+$ mvn install -Dquickly -pl buildingtools,components/camel-jpa,components/camel-sql,components/camel-jackson -am
+----
+
+Then run the tests from the directory of the example. They log each statement that a route sends:
+
+----
+$ mvn verify
+----
+
+They use H2 in memory. For PostgreSQL (the tables are dropped and created):
+
+----
+$ mvn verify -Dorders.db.url=jdbc:postgresql://localhost:5432/orders -Dorders.db.user=me -Dorders.db.password=secret
+----
+
+=== What the tests show
+
+* *Locking*: `@OptimisticLocking(cascade = true)` makes the version of the order protect its lines and allocations. Two
+transactions that change different lines of an order are a conflict. With statements, each route must check and increment
+the version of the order itself. The version of JPA does not cascade: without this annotation of EclipseLink, the two
+changes are both stored.
+* *Order of the writes*: EclipseLink writes the rows of a table ordered by id, so transactions that share rows do not
+deadlock on them when they commit. Statements lock the rows in the order in which the route sends them. The same is true
+for pessimistic locks, which EclipseLink takes when the application asks for them.
+* *Reading*: the query decides how the relationships are read. Reading 20 orders with 5 lines and 2 allocations each takes
+125 statements with no hint, 3 with batch reading and 1 with join fetching, with the same mapping.
+* *Both together*: a statement of the SQL component joins the transaction of the entities.
+* *Where entities need care*: `merge` reads the order before it writes it, so saving takes more statements than the SQL
+variant does. It also takes a document without lines as an order whose lines were all removed.
