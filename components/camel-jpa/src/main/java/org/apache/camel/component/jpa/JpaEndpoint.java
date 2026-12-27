@@ -163,8 +163,8 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
     private boolean transacted;
     @UriParam(label = "consumer",
               description = "To configure whether to skip an entity that another transaction has locked, instead of "
-                            + "waiting for its lock, so that several consumers can share a table. With Hibernate and "
-                            + "a pessimistic lockModeType, the consumer locks the entity with SKIP LOCKED, where the "
+                            + "waiting for its lock, so that several consumers can share a table. With Hibernate or "
+                            + "EclipseLink and a pessimistic lockModeType, the consumer locks the entity with SKIP LOCKED, where the "
                             + "database supports it: an entity that another transaction holds, or that is no longer "
                             + "in the database, is skipped, and the poll goes on, also on PostgreSQL. Otherwise the "
                             + "consumer gives the lock the timeout 0 (NOWAIT, if the JPA provider applies it), and a "
@@ -174,9 +174,11 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
               description = "How long the consumer waits for the lock of an entity (see consumeLockEntity) that "
                             + "another transaction holds. It is given to the JPA provider as the "
                             + "jakarta.persistence.lock.timeout hint, which the provider applies if the database "
-                            + "supports it: for example Hibernate on PostgreSQL sets lock_timeout for the lock. The "
+                            + "supports it: for example Hibernate on PostgreSQL sets lock_timeout for the lock. With "
+                            + "EclipseLink on H2, MySQL, MariaDB and PostgreSQL, the consumer sets the lock timeout of "
+                            + "the database itself, and skips an entity whose lock times out, also on PostgreSQL. The "
                             + "default 0 sets no timeout: the lock waits as long as the database lets it, which on "
-                            + "PostgreSQL is until the other transaction ends. On PostgreSQL a lock that times out "
+                            + "PostgreSQL is until the other transaction ends. With Hibernate on PostgreSQL a lock that times out "
                             + "rolls back the poll: the entities that the poll routed before the locked one are "
                             + "routed again by each poll, for as long as the other transaction holds the lock, so the "
                             + "route must be idempotent. Not used with skipLockedEntity. The value is in millis, and "
@@ -617,11 +619,11 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
 
     /**
      * To configure whether to skip an entity that another transaction has locked, instead of waiting for its lock, so
-     * that several consumers can share a table. With Hibernate and a pessimistic lockModeType, the consumer locks the
-     * entity with SKIP LOCKED, where the database supports it: an entity that another transaction holds, or that is no
-     * longer in the database, is skipped, and the poll goes on, also on PostgreSQL. Otherwise the consumer gives the
-     * lock the timeout 0 (NOWAIT, if the JPA provider applies it), and a lock that fails is handled as one that times
-     * out with lockTimeout.
+     * that several consumers can share a table. With Hibernate or EclipseLink and a pessimistic lockModeType, the
+     * consumer locks the entity with SKIP LOCKED, where the database supports it: an entity that another transaction
+     * holds, or that is no longer in the database, is skipped, and the poll goes on, also on PostgreSQL. Otherwise the
+     * consumer gives the lock the timeout 0 (NOWAIT, if the JPA provider applies it), and a lock that fails is handled
+     * as one that times out with lockTimeout.
      */
     public void setSkipLockedEntity(boolean skipLockedEntity) {
         this.skipLockedEntity = skipLockedEntity;
@@ -634,11 +636,13 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
     /**
      * How long the consumer waits for the lock of an entity (see consumeLockEntity) that another transaction holds. It
      * is given to the JPA provider as the jakarta.persistence.lock.timeout hint, which the provider applies if the
-     * database supports it: for example Hibernate on PostgreSQL sets lock_timeout for the lock. The default 0 sets no
-     * timeout: the lock waits as long as the database lets it, which on PostgreSQL is until the other transaction ends.
-     * On PostgreSQL a lock that times out rolls back the poll: the entities that the poll routed before the locked one
-     * are routed again by each poll, for as long as the other transaction holds the lock, so the route must be
-     * idempotent. Not used with skipLockedEntity. The value is in millis, and must not be negative.
+     * database supports it: for example Hibernate on PostgreSQL sets lock_timeout for the lock. With EclipseLink on H2,
+     * MySQL, MariaDB and PostgreSQL, the consumer sets the lock timeout of the database itself, and skips an entity
+     * whose lock times out, also on PostgreSQL. The default 0 sets no timeout: the lock waits as long as the database
+     * lets it, which on PostgreSQL is until the other transaction ends. With Hibernate on PostgreSQL a lock that times
+     * out rolls back the poll: the entities that the poll routed before the locked one are routed again by each poll,
+     * for as long as the other transaction holds the lock, so the route must be idempotent. Not used with
+     * skipLockedEntity. The value is in millis, and must not be negative.
      */
     public void setLockTimeout(long lockTimeout) {
         this.lockTimeout = lockTimeout;

@@ -1,0 +1,76 @@
+== Camel Example JPA with EclipseLink
+
+This example stores orders with the JPA component and EclipseLink 5.0, and processes them with two consumers that share
+the table. Its main subject is locking: one property chooses how the consumers lock the orders, and the test runs every
+locking option of the component.
+
+=== The routes
+
+[cols="1,3",options="header"]
+|===
+|Route |What it shows
+|`ingest` |JSON file to an order with its lines, stored with `EntityManager.persist()`
+|`process-1`, `process-2` |Two consumers of the new orders, as two instances of an application would be. The order is
+managed, so the changes of the route are stored when the poll commits, and `@Consumed` marks it processed
+|`update` |Stores an order that was read earlier. A stale one fails with an `OptimisticLockException`, which the route
+handles
+|`report`, `reportQuery` |A producer that runs a query
+|===
+
+=== Build
+
+The example uses the locking of `camel-jpa` in this repository, and is not a module of its build. Build what it needs
+first, with JDK 21 and Maven 3.9.12 or later, from the root of the repository:
+
+----
+$ mvn install -Dquickly -pl components/camel-jpa,components/camel-jackson,core/camel-main -am
+----
+
+=== Run
+
+From the directory of the example, run the tests or the application (Ctrl+C stops it):
+
+----
+$ mvn verify
+$ mvn compile exec:java
+----
+
+EclipseLink logs its SQL. The statement that locks a row for `skipLockedEntity` or `lockTimeout` is not in that log, as
+Camel sends it itself. While the application runs, copy another JSON file into
+`data/inbox`. The warning about a missing table at the start is EclipseLink dropping tables that do not exist yet.
+
+=== Locking options
+
+Set `orders.locking` in `application.properties`, or on the command line:
+
+----
+$ mvn compile exec:java -Dorders.locking="lockModeType=PESSIMISTIC_WRITE&lockTimeout=1000"
+----
+
+[cols="2,4",options="header"]
+|===
+|Option |With two consumers
+|`lockModeType=PESSIMISTIC_WRITE` (the default of the component) |Locks the row. The other consumer waits for the poll to
+commit
+|`lockModeType=PESSIMISTIC_READ` |The same with EclipseLink, which has no shared lock
+|`lockModeType=PESSIMISTIC_FORCE_INCREMENT` |Locks the row and increments the version
+|`lockModeType=OPTIMISTIC` or `READ` |No row lock. Both consumers can route the same order, and the poll that commits last
+is rolled back and runs again
+|`lockModeType=OPTIMISTIC_FORCE_INCREMENT` or `WRITE` |The same, and increments the version
+|`lockModeType=NONE`, or `consumeLockEntity=false` |No lock. The `@Version` still finds the conflict, as the route changes
+the order
+|`skipLockedEntity=true` |With a pessimistic mode: skips the orders that the other consumer holds, so both work at the same
+time. This example uses it
+|`lockTimeout=1000` |With a pessimistic mode: waits for an order for a second at most, then skips it
+|===
+
+A consumer lists the orders before it locks them. The other consumer can have processed one in between, so the routes
+check the status again once they hold the lock.
+
+=== PostgreSQL
+
+The example uses H2 in memory. To use PostgreSQL (the tables are dropped and created):
+
+----
+$ mvn compile exec:java -Dorders.db.url=jdbc:postgresql://localhost:5432/orders -Dorders.db.user=me -Dorders.db.password=secret
+----

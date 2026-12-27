@@ -1,0 +1,3 @@
+{ "customer": "Acme",
+  "lines": [ { "sku": "BROOM", "quantity": 4, "unitPrice": 89.50 },
+             { "sku": "GRIPPER", "quantity": 8, "unitPrice": 24.00 } ] }

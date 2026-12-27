@@ -59,9 +59,11 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
 
     private static final String LOCK_TIMEOUT = "jakarta.persistence.lock.timeout";
     // the lock timeout that Hibernate takes as SKIP LOCKED (org.hibernate.Timeouts.SKIP_LOCKED_MILLI): the JPA
-    // specification has no such value, OpenJPA rejects it, and EclipseLink takes it as a wait time
+    // specification has no such value, OpenJPA rejects it, and EclipseLink takes it as a wait time (it has no SKIP LOCKED,
+    // see EclipseLinkRowLock)
     private static final int SKIP_LOCKED = -2;
     private static final String HIBERNATE_SESSION = "org.hibernate.Session";
+    private static final String ECLIPSELINK_ENTITY_MANAGER = "org.eclipse.persistence.jpa.JpaEntityManager";
     private static final Map<String, Object> NOWAIT;
     private final EntityManagerFactory entityManagerFactory;
     private final TransactionStrategy transactionStrategy;
@@ -78,7 +80,9 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
     private boolean transacted;
     private boolean skipLockedEntity;
     private long lockTimeout;
-    private Boolean skipLockedSupported;
+    private JpaProvider jpaProvider;
+    // only with EclipseLink, as it needs its classes
+    private EclipseLinkRowLock eclipseLinkRowLock;
     private Exception routeException;
     private final AtomicBoolean notEntityWarned = new AtomicBoolean();
 
@@ -86,6 +90,12 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
         NOWAIT = new HashMap<>();
         // an int of millis, like the hint given with lockTimeout
         NOWAIT.put(LOCK_TIMEOUT, 0);
+    }
+
+    private enum JpaProvider {
+        HIBERNATE,
+        ECLIPSELINK,
+        OTHER
     }
 
     private static final class DataHolder {
@@ -378,11 +388,11 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
      * Sets whether to skip an entity that another transaction has locked, instead of waiting for its lock. This allows
      * different instances to process entities at the same time but not processing the same entity.
      * <p/>
-     * With Hibernate and a pessimistic lock mode, the entity is locked with <tt>SKIP LOCKED</tt> (where the database
-     * supports it): an entity that another transaction holds, or that is no longer in the database, is skipped and the
-     * transaction goes on, also on PostgreSQL, where a failed lock aborts the transaction. Otherwise the lock is given
-     * the <tt>jakarta.persistence.lock.timeout</tt> hint 0 (NOWAIT, if the JPA provider applies it), and the entity is
-     * skipped if the lock fails and the transaction can go on.
+     * With Hibernate or EclipseLink and a pessimistic lock mode, the entity is locked with <tt>SKIP LOCKED</tt> (where
+     * the database supports it): an entity that another transaction holds, or that is no longer in the database, is
+     * skipped and the transaction goes on, also on PostgreSQL, where a failed lock aborts the transaction. Otherwise
+     * the lock is given the <tt>jakarta.persistence.lock.timeout</tt> hint 0 (NOWAIT, if the JPA provider applies it),
+     * and the entity is skipped if the lock fails and the transaction can go on.
      */
     public void setSkipLockedEntity(boolean skipLockedEntity) {
         this.skipLockedEntity = skipLockedEntity;
@@ -394,8 +404,9 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
 
     /**
      * Sets how long, in millis, to wait for the lock of an entity that another transaction holds. It is given to the
-     * JPA provider as the <tt>jakarta.persistence.lock.timeout</tt> hint. The default <tt>0</tt> sets no timeout. Not
-     * used with skipLockedEntity. Must not be negative.
+     * JPA provider as the <tt>jakarta.persistence.lock.timeout</tt> hint. With EclipseLink, which applies the hint only
+     * on Oracle, the consumer sets the lock timeout of the database too (H2, MySQL, MariaDB and PostgreSQL). The
+     * default <tt>0</tt> sets no timeout. Not used with skipLockedEntity. Must not be negative.
      */
     public void setLockTimeout(long lockTimeout) {
         this.lockTimeout = lockTimeout;
@@ -439,6 +450,11 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
             } else if (lockTimeout > 0) {
                 // the JPA hint is an int of millis
                 int millis = (int) Math.min(lockTimeout, Integer.MAX_VALUE);
+                if (isPessimistic(lockModeType) && getJpaProvider(entityManager) == JpaProvider.ECLIPSELINK
+                        && !getEclipseLinkRowLock().lockWithTimeout(entity, entityManager, millis)) {
+                    LOG.debug("Skipping entity whose lock timed out, or no longer in the database: {}", entity);
+                    return false;
+                }
                 entityManager.lock(entity, lockModeType, Map.of(LOCK_TIMEOUT, millis));
             } else {
                 entityManager.lock(entity, lockModeType);
@@ -491,21 +507,21 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
      *         database. True if it is now locked, or if SKIP LOCKED is not used.
      */
     private boolean lockSkipLocked(Object entity, EntityManager entityManager) {
-        LockModeType rowLock;
-        if (lockModeType == LockModeType.PESSIMISTIC_READ) {
-            rowLock = LockModeType.PESSIMISTIC_READ;
-        } else if (lockModeType == LockModeType.PESSIMISTIC_WRITE
-                || lockModeType == LockModeType.PESSIMISTIC_FORCE_INCREMENT) {
-            // Hibernate always locks the rows of a query with PESSIMISTIC_FORCE_INCREMENT with NOWAIT
-            rowLock = LockModeType.PESSIMISTIC_WRITE;
-        } else {
+        if (!isPessimistic(lockModeType)) {
             // an optimistic lock mode locks no row
             return true;
         }
+        JpaProvider provider = getJpaProvider(entityManager);
+        if (provider == JpaProvider.ECLIPSELINK) {
+            return getEclipseLinkRowLock().lockSkipLocked(entity, entityManager);
+        }
         EntityType<?> type = findEntityType(entity, entityManager);
-        if (type == null || !isSkipLockedSupported(entityManager)) {
+        if (type == null || provider != JpaProvider.HIBERNATE) {
             return true;
         }
+        // Hibernate always locks the rows of a query with PESSIMISTIC_FORCE_INCREMENT with NOWAIT
+        LockModeType rowLock = lockModeType == LockModeType.PESSIMISTIC_READ
+                ? LockModeType.PESSIMISTIC_READ : LockModeType.PESSIMISTIC_WRITE;
         return !selectSkipLocked(type, entity, entityManager, rowLock).isEmpty();
     }
 
@@ -524,41 +540,59 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
                 .getResultList();
     }
 
+    private static boolean isPessimistic(LockModeType mode) {
+        return mode == LockModeType.PESSIMISTIC_READ || mode == LockModeType.PESSIMISTIC_WRITE
+                || mode == LockModeType.PESSIMISTIC_FORCE_INCREMENT;
+    }
+
+    private EclipseLinkRowLock getEclipseLinkRowLock() {
+        if (eclipseLinkRowLock == null) {
+            eclipseLinkRowLock = new EclipseLinkRowLock();
+        }
+        return eclipseLinkRowLock;
+    }
+
     /**
-     * Whether the JPA provider locks with SKIP LOCKED: Hibernate does, when given the lock timeout -2.
+     * The JPA provider, which decides how a row is locked with SKIP LOCKED or a timeout: Hibernate does it when given
+     * the lock timeout, EclipseLink needs {@link EclipseLinkRowLock}, and the others only get the lock timeout hint.
      */
-    private boolean isSkipLockedSupported(EntityManager entityManager) {
-        Boolean answer = skipLockedSupported;
+    private JpaProvider getJpaProvider(EntityManager entityManager) {
+        JpaProvider answer = jpaProvider;
         if (answer == null) {
             Object delegate;
             try {
                 delegate = entityManager.getDelegate();
             } catch (IllegalStateException | PersistenceException e) {
-                LOG.debug("Cannot tell whether the JPA provider is Hibernate, locking with NOWAIT: {}", e.getMessage(), e);
+                LOG.debug("Cannot tell which JPA provider is used, locking with the timeout hint: {}", e.getMessage(), e);
                 delegate = null;
             }
             if (delegate == null) {
-                // not known, such as with a closed EntityManager: lock with NOWAIT this time, and check again the next
-                // time, instead of keeping NOWAIT for the life of the consumer
-                return false;
+                // not known, such as with a closed EntityManager: lock with the hint this time, and check again the next
+                // time, instead of keeping it for the life of the consumer
+                return JpaProvider.OTHER;
             }
-            answer = isHibernate(delegate);
-            skipLockedSupported = answer;
-            LOG.debug("skipLockedEntity locks with {}", answer ? "SKIP LOCKED" : "NOWAIT");
+            if (isInstance(delegate, HIBERNATE_SESSION)) {
+                answer = JpaProvider.HIBERNATE;
+            } else if (isInstance(delegate, ECLIPSELINK_ENTITY_MANAGER)) {
+                answer = JpaProvider.ECLIPSELINK;
+            } else {
+                answer = JpaProvider.OTHER;
+            }
+            jpaProvider = answer;
+            LOG.debug("Locking entities for JPA provider {}", answer);
         }
         return answer;
     }
 
-    private static boolean isHibernate(Object delegate) {
+    private static boolean isInstance(Object delegate, String className) {
         ClassLoader classLoader = delegate.getClass().getClassLoader();
         if (classLoader == null) {
             return false;
         }
         try {
-            Class<?> session = Class.forName(HIBERNATE_SESSION, false, classLoader);
-            return session.isInstance(delegate);
+            return Class.forName(className, false, classLoader).isInstance(delegate);
         } catch (ClassNotFoundException | LinkageError e) {
-            // no Hibernate: lock with NOWAIT
+            // another JPA provider
             return false;
         }
     }
