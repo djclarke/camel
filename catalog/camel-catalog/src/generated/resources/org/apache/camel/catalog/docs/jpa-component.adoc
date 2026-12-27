@@ -15,7 +15,7 @@
 The JPA component enables you to store and retrieve Java objects from
 persistent storage using EJB 3's Java Persistence Architecture (JPA).
 JPA is a standard interface layer that wraps Object/Relational Mapping
-(ORM) products such as OpenJPA, Hibernate, TopLink, and so on.
+(ORM) products such as EclipseLink, Hibernate, OpenJPA, and so on.
 
 Maven users will need to add the following dependency to their `pom.xml`
 for this component:
@@ -253,7 +253,7 @@ YAML::
 A job that fails in the second route keeps the status `CLAIMED`, and the consumer does not poll it again. Handle the
 failure in the second route, for example by setting the status back to `NEW`.
 
-[summary="consumeLockEntity and lockModeType PESSIMISTIC_WRITE; lockTimeout; PostgreSQL PessimisticLockException, idle_in_transaction_session_timeout",summary-hash=1a604f36]
+[summary="consumeLockEntity and lockModeType PESSIMISTIC_WRITE; lockTimeout; PostgreSQL PessimisticLockException, idle_in_transaction_session_timeout",summary-hash=cc020db2]
 === Locking the consumed entities
 
 With `consumeLockEntity=true` (the default), the consumer locks each entity before it routes it, with the
@@ -270,13 +270,15 @@ one more session waiting for the lock.
 
 The consumer waits for at most `lockTimeout`, or not at all with `skipLockedEntity=true` (see below). The JPA
 provider applies `lockTimeout` if it can with the database: Hibernate 7.4, for one, sets `lock_timeout` for the lock on
-PostgreSQL, so the database itself cancels the wait.
+PostgreSQL, so the database itself cancels the wait. EclipseLink applies it only on Oracle, so with EclipseLink on H2,
+MySQL, MariaDB and PostgreSQL the consumer sets the lock timeout of the database itself, for the lock only (see
+<<_locking_with_eclipselink>>).
 
 What happens to a lock that the consumer does not get in time depends on the database:
 
 * When the transaction can go on, the JPA provider reports a `LockTimeoutException`: the consumer skips the entity and
 routes the next one.
-* On PostgreSQL, the failed lock aborts the transaction, and the JPA provider reports a `PessimisticLockException`: the
+* On PostgreSQL with Hibernate, the failed lock aborts the transaction, and the JPA provider reports a `PessimisticLockException`: the
 consumer routes no more entities in this poll, and the poll is rolled back. The entities that the poll routed before
 the locked one are not consumed, so the next poll routes them again. This repeats on every poll for as long as the other
 transaction holds the lock: instead of waiting for the lock, the consumer routes the entities ahead of the locked one
@@ -288,7 +290,7 @@ does not end, set a timeout on the database, such as `idle_in_transaction_sessio
 a session. Set it above the time a poll takes to route its entities: while the route runs, the session of the poll is
 idle in transaction too.
 
-[summary="skipLockedEntity=true for several consumers; SKIP LOCKED with Hibernate, NOWAIT hint otherwise; PESSIMISTIC_READ caveat; OpenJPA limits",summary-hash=93a8eb3e]
+[summary="skipLockedEntity=true for several consumers; SKIP LOCKED with Hibernate and EclipseLink, NOWAIT hint otherwise; PESSIMISTIC_READ caveat; OpenJPA limits",summary-hash=136728be]
 ==== Skipping the locked entities
 
 With `skipLockedEntity=true`, the consumer skips an entity that another transaction holds, instead of waiting for its
@@ -297,9 +299,9 @@ the row exclusively, `PESSIMISTIC_WRITE` (the default) or `PESSIMISTIC_FORCE_INC
 entities that the others are consuming. `PESSIMISTIC_READ` does not keep the consumers apart: it takes a shared lock
 (`FOR SHARE` on PostgreSQL), which another consumer gets too, so two consumers can route the same entity.
 
-With Hibernate, and a pessimistic `lockModeType` (`PESSIMISTIC_WRITE`, `PESSIMISTIC_READ` or
+With Hibernate or EclipseLink, and a pessimistic `lockModeType` (`PESSIMISTIC_WRITE`, `PESSIMISTIC_READ` or
 `PESSIMISTIC_FORCE_INCREMENT`), the consumer locks the entity with a select of the entity with `SKIP LOCKED` (with
-`PESSIMISTIC_WRITE` on PostgreSQL, `SELECT ... FOR NO KEY UPDATE OF ... SKIP LOCKED`), where the database supports it:
+`PESSIMISTIC_WRITE` of Hibernate on PostgreSQL, `SELECT ... FOR NO KEY UPDATE OF ... SKIP LOCKED`), where the database supports it:
 PostgreSQL, MySQL, Oracle and H2, among others. The select returns no row for a locked entity, which is no error, so the poll goes on and
 commits the entities it consumed, also on PostgreSQL. An entity that another consumer has deleted since the poll listed
 it (`consumeDelete=true`, the default) is skipped too. An entity that another consumer has only updated
@@ -312,6 +314,47 @@ Otherwise, with another JPA provider or an optimistic `lockModeType`, the consum
 the query timeout of JDBC, where `0` sets no timeout, so on PostgreSQL its lock waits for the other transaction, as
 without `skipLockedEntity`. With OpenJPA, an entity that another consumer has deleted since the poll listed it fails
 the lock with an `OptimisticLockException`, which rolls back the poll.
+
+[summary="EclipseLink: every LockModeType; SKIP LOCKED and lockTimeout with a JDBC row lock per database; PESSIMISTIC_READ is FOR UPDATE; pollEnrich limits",summary-hash=b0bd38b5]
+==== Locking with EclipseLink
+
+Every `LockModeType` works with EclipseLink. The optimistic modes and the `FORCE_INCREMENT` ones need an entity with a
+`@Version`:
+
+[cols="2,4",options="header"]
+|===
+|lockModeType |What the consumer does with EclipseLink
+|`NONE` |No lock. The `@Version` of an entity that the route changes is still checked at the commit.
+|`OPTIMISTIC`, `READ` |Checks at the commit of the poll that no other transaction changed the entity.
+|`OPTIMISTIC_FORCE_INCREMENT`, `WRITE` |As `OPTIMISTIC`, and increments the version, also when the route changes nothing.
+|`PESSIMISTIC_WRITE`, `PESSIMISTIC_READ` |Locks the row with `SELECT ... FOR UPDATE`. EclipseLink has no shared lock, so
+`PESSIMISTIC_READ` keeps other consumers out too.
+|`PESSIMISTIC_FORCE_INCREMENT` |As `PESSIMISTIC_WRITE`, and increments the version.
+|===
+
+An entity that another transaction changed or deleted fails an optimistic mode with an `OptimisticLockException`, which
+rolls back the whole poll. The next poll routes the entities again, so the route must be idempotent.
+
+EclipseLink has no `SKIP LOCKED`, and marks the transaction rollback only when a lock fails. So with a pessimistic
+`lockModeType`, and `skipLockedEntity` or `lockTimeout`, the consumer first locks the row of the entity itself, on the
+JDBC connection of the transaction. An entity that it cannot lock is skipped, and the poll goes on:
+
+[cols="1,3,3",options="header"]
+|===
+|Database |skipLockedEntity |lockTimeout
+|H2 |`SKIP LOCKED`, from 2.2 |`SET LOCK_TIMEOUT`
+|MySQL |`SKIP LOCKED`, from 8.0 |`innodb_lock_wait_timeout`, rounded up to seconds
+|MariaDB |`SKIP LOCKED`, from 10.6 |`innodb_lock_wait_timeout`, rounded up to seconds
+|Oracle |`SKIP LOCKED` |`FOR UPDATE WAIT` of EclipseLink, rounded up to seconds
+|PostgreSQL |`SKIP LOCKED`, from 9.5 |`lock_timeout`, with a savepoint
+|Others |`NOWAIT` of EclipseLink: a locked entity rolls back the poll |Not applied
+|===
+
+With joined inheritance, this locks the row in the table of the root entity.
+
+The polling consumer (`pollEnrich`) applies the `lockModeType` to its query, and does not use `skipLockedEntity` or
+`lockTimeout`. On PostgreSQL, a pessimistic `lockModeType` fails there for the root entity of a joined inheritance:
+EclipseLink reads the tables of the subclasses with an outer join, which PostgreSQL cannot lock.
 
 [summary="Set entityManagerFactory on JpaComponent; auto lookup from the registry unless ambiguous; each endpoint creates its own otherwise",summary-hash=4a542302]
 === Configuring EntityManagerFactory
@@ -368,7 +411,7 @@ explicitly configure a JPA component that references the
 </bean>
 ----
 
-[summary="RESOURCE_LOCAL EntityManagerFactory built outside Spring; fixes: joinTransaction, sharedEntityManager=true, DefaultTransactionStrategy",summary-hash=38d17c29]
+[summary="RESOURCE_LOCAL EntityManagerFactory built outside Spring; fixes: joinTransaction, sharedEntityManager=true, DefaultTransactionStrategy",summary-hash=b0723a4f]
 ==== TransactionRequiredException, or nothing is written
 
 A `jakarta.persistence.TransactionRequiredException` (such as `No active transaction`, or `no transaction is in progress`
@@ -381,6 +424,8 @@ not even one of a `JpaTransactionManager` for the same `EntityManagerFactory`. T
 
 * Hibernate fails with the `TransactionRequiredException` when the `EntityManager` is flushed. With `flushOnSend=false`,
 the producer may not fail at all: nothing is written, and there is no exception.
+* EclipseLink fails with the `TransactionRequiredException` as soon as the `EntityManager` joins the transaction:
+`joinTransaction has been called on a resource-local EntityManager`.
 * OpenJPA fails with an `InvalidStateException`: `This broker is not configured to use managed transactions`.
 
 To fix it, do one of the following:

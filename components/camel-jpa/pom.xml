@@ -61,6 +61,15 @@
             <version>${jakarta-persistence-api-version}</version>
         </dependency>
 
+        <dependency>
+            <!-- only for the row locks of the consumer (EclipseLinkRowLock), when EclipseLink is the JPA provider -->
+            <groupId>org.eclipse.persistence</groupId>
+            <artifactId>org.eclipse.persistence.jpa</artifactId>
+            <version>${eclipselink-version}</version>
+            <scope>provided</scope>
+            <optional>true</optional>
+        </dependency>
+
         <!-- test dependencies -->
         <dependency>
             <groupId>org.apache.camel</groupId>

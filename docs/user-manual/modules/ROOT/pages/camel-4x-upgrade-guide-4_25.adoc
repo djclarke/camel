@@ -3532,6 +3532,22 @@ the polled exchange is done, instead of leaving it open. With `pollEnrich` this 
 completes. With a `ConsumerTemplate`, call `doneUoW(exchange)` when you are done with the received exchange, as for any
 other polled endpoint.
 
+=== camel-jpa - skipLockedEntity and lockTimeout skip a locked entity with EclipseLink
+
+[.upgrade-impact-behavior]#Behavior change#
+
+With EclipseLink and a pessimistic `lockModeType` (the default `PESSIMISTIC_WRITE`), the consumer now skips an entity that
+another transaction holds, and commits the other entities of the poll:
+
+* With `skipLockedEntity=true`, it locks each row with `SKIP LOCKED` on H2, MySQL, MariaDB, Oracle and PostgreSQL. Before,
+it locked with `NOWAIT`, and EclipseLink rolled back the whole poll when the lock failed.
+* With `lockTimeout`, it sets the lock timeout of the database for the lock, on H2, MySQL, MariaDB and PostgreSQL. Before,
+EclipseLink ignored the timeout on these databases, so the poll waited as long as the database let it.
+
+An entity that another consumer has deleted since the poll listed it is skipped too. Before, its lock failed with an
+`OptimisticLockException`, and the poll was rolled back. Other JPA providers, and the optimistic lock modes, are not
+affected.
+
 === camel-jslt - the CamelJsltString header is removed after use
 
 [.upgrade-impact-behavior]#Behavior change#
