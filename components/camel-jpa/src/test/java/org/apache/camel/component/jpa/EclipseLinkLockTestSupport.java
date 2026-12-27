@@ -34,6 +34,7 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.LockModeType;
 import jakarta.persistence.OptimisticLockException;
+import jakarta.persistence.PersistenceException;
 
 import javax.sql.DataSource;
 
@@ -52,7 +53,9 @@ import org.springframework.orm.jpa.persistenceunit.PersistenceManagedTypes;
 import org.springframework.orm.jpa.vendor.EclipseLinkJpaVendorAdapter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -154,6 +157,12 @@ abstract class EclipseLinkLockTestSupport extends CamelTestSupport {
         }
     }
 
+    /** The classes of eclipselink-lock-orm.xml. */
+    static PersistenceManagedTypes managedTypes() {
+        return PersistenceManagedTypes.of(LockItem.class.getName(), ParentItem.class.getName(), ChildItem.class.getName(),
+                CompositeItem.class.getName());
+    }
+
     protected abstract DataSource dataSource();
 
     /** Selects the lock timeout that the database applies to the connection. */
@@ -164,8 +173,7 @@ abstract class EclipseLinkLockTestSupport extends CamelTestSupport {
         entityManagerFactoryBean = new LocalContainerEntityManagerFactoryBean();
         entityManagerFactoryBean.setDataSource(dataSource());
         entityManagerFactoryBean.setJpaVendorAdapter(new EclipseLinkJpaVendorAdapter());
-        entityManagerFactoryBean.setManagedTypes(PersistenceManagedTypes.of(LockItem.class.getName(),
-                ParentItem.class.getName(), ChildItem.class.getName(), CompositeItem.class.getName()));
+        entityManagerFactoryBean.setManagedTypes(managedTypes());
         entityManagerFactoryBean.setMappingResources("org/apache/camel/component/jpa/eclipselink-lock-orm.xml");
         entityManagerFactoryBean.setPersistenceUnitName("eclipseLinkLock");
         entityManagerFactoryBean.setJpaPropertyMap(Map.of(
@@ -362,6 +370,21 @@ abstract class EclipseLinkLockTestSupport extends CamelTestSupport {
             String before = lockTimeoutOfTheConnection(em);
             assertTrue(new EclipseLinkRowLock().lockWithTimeout(em.find(LockItem.class, 1L), em, 1234));
             assertEquals(before, lockTimeoutOfTheConnection(em));
+        });
+    }
+
+    @Test
+    void lockTimeoutOfTheConnectionIsRestoredAfterAQuery() {
+        inTransaction(em -> {
+            EclipseLinkRowLock rowLock = new EclipseLinkRowLock();
+            String before = lockTimeoutOfTheConnection(em);
+            assertNotEquals(before, rowLock.queryWithTimeout(em, 1234, () -> lockTimeoutOfTheConnection(em)));
+            assertEquals(before, lockTimeoutOfTheConnection(em));
+
+            PersistenceException failure = new PersistenceException("forced");
+            assertSame(failure, assertThrows(PersistenceException.class, () -> rowLock.queryWithTimeout(em, 1234, () -> {
+                throw failure;
+            })));
         });
     }
 

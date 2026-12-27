@@ -315,7 +315,7 @@ the query timeout of JDBC, where `0` sets no timeout, so on PostgreSQL its lock 
 without `skipLockedEntity`. With OpenJPA, an entity that another consumer has deleted since the poll listed it fails
 the lock with an `OptimisticLockException`, which rolls back the poll.
 
-[summary="EclipseLink: every LockModeType; SKIP LOCKED and lockTimeout with a JDBC row lock per database; PESSIMISTIC_READ is FOR UPDATE; pollEnrich limits",summary-hash=b0bd38b5]
+[summary="EclipseLink: every LockModeType; SKIP LOCKED and lockTimeout with a JDBC row lock per database; PESSIMISTIC_READ is FOR UPDATE",summary-hash=661dcf7c]
 ==== Locking with EclipseLink
 
 Every `LockModeType` works with EclipseLink. The optimistic modes and the `FORCE_INCREMENT` ones need an entity with a
@@ -352,9 +352,149 @@ JDBC connection of the transaction. An entity that it cannot lock is skipped, an
 
 With joined inheritance, this locks the row in the table of the root entity.
 
-The polling consumer (`pollEnrich`) applies the `lockModeType` to its query, and does not use `skipLockedEntity` or
-`lockTimeout`. On PostgreSQL, a pessimistic `lockModeType` fails there for the root entity of a joined inheritance:
-EclipseLink reads the tables of the subclasses with an outer join, which PostgreSQL cannot lock.
+For the locks of `pollEnrich`, see <<_locking_with_pollenrich>>.
+
+[summary="Read entities in the middle of a route: when to use it, body per number of results, nothing consumed, timeout -1, 0 or more; claim example",summary-hash=5b2fde88]
+=== Polling with pollEnrich
+
+With xref:eips:pollEnrich-eip.adoc[Poll Enrich], a route reads entities in the middle of its work, when it needs them,
+instead of being started by them. A `ConsumerTemplate` works in the same way.
+
+Use it when something else than the table starts the route, such as a timer, an HTTP request or another message, and the
+route then takes the next entity, or looks up the entities that belong to the message. Use the consumer
+(`from("jpa:...")`) to process a table as a queue: it deletes or marks the entities, and it holds their locks. To look up
+an entity by its primary key, or to run a query with parameters from the message, the producer (`findEntity`, `query`) is
+simpler.
+
+`pollEnrich` runs the `query`, `namedQuery` or `nativeQuery` once (without one, it reads all the entities of the class),
+and gives the message:
+
+* The entity, when the query returns one.
+* A `List` of the entities, when it returns several. The list is empty when it returns none: `pollEnrich` does not wait for
+an entity to arrive, whatever its timeout. Use `maximumResults=1` to get one entity at most.
+
+It differs from the consumer in these points:
+
+* It only reads. It does not delete the entities, and does not call `@Consumed` or `@PreConsumed`. `consumeDelete`,
+`maxMessagesPerPoll` and `transacted` have no effect.
+* The entities are detached. A change that the route makes is only stored when the route sends the entity to a JPA
+producer.
+* The values of `parameters` are used as they are. To put a value of the message in the query, use a dynamic endpoint URI,
+and only with values that you trust, as they become a part of the query.
+
+[summary="timeout -1 in a transacted route holds the lock; timeout over 0 or no transaction releases it; skipLockedEntity, lockTimeout; usePassedInEntityManager",summary-hash=4d7e40a1]
+==== Locking with pollEnrich
+
+With `consumeLockEntity=true` (the default), the query locks the entities with the `lockModeType`. A `nativeQuery` does
+not lock.
+
+How long the locks are held depends on the transaction. `pollEnrich` joins the transaction of the route, if there is one
+in its thread. Otherwise, it runs the query in a transaction of its own, which ends, and releases the locks, before the
+route goes on:
+
+[cols="2,2,3",options="header"]
+|===
+|Timeout of pollEnrich |In a `transacted` route |Otherwise
+|`-1` (the default) |Locks until the route completes |Locks during the query only
+|`0` |As with `-1`, but only with `skipLockedEntity=true` and Hibernate or EclipseLink. Otherwise it does not lock, so that
+it does not wait |Locks during the query only, or not at all
+|More than `0` |Locks during the query only, as the query runs in another thread |Locks during the query only
+|===
+
+So to keep two routes from working on the same entity, use a `transacted` route and the timeout `-1`. Without it, two
+routes can read the same entity one after the other. An entity with a `@Version` then still makes the second one that
+stores it fail with an `OptimisticLockException`.
+
+When another transaction holds the lock of an entity:
+
+* By default, the query waits for it, as long as the database lets it.
+* With `skipLockedEntity=true`, the query leaves the entity out, with `SKIP LOCKED`. `maximumResults` counts only the
+entities that are not locked, so several routes with `maximumResults=1` each get another entity. This needs Hibernate or
+EclipseLink, a pessimistic `lockModeType`, and a database with `SKIP LOCKED` (see above).
+* With `lockTimeout`, the query waits for at most this time. It then fails with a `PersistenceException`, such as a
+`LockTimeoutException` or a `PessimisticLockException`: unlike the consumer, it does not skip the entity. It also marks
+the transaction of the route rollback only.
+
+The timeout of `pollEnrich` is no lock timeout. When it expires, the route goes on without a result, but the query can
+wait for the lock in its thread until the database ends the wait. Set a `lockTimeout` below it.
+
+In the following example, each message on the queue takes the next new job, and holds its lock until the job is stored.
+Several instances can do this at the same time. The producer needs `usePassedInEntityManager=true`: with another
+`EntityManager`, and so another database connection, its update would wait for the lock that the route itself holds.
+
+[tabs]
+====
+Java::
++
+[source,java]
+----
+from("jms:queue:startJob")
+    .transacted()
+    .pollEnrich("jpa:com.example.Job?skipLockedEntity=true&maximumResults=1"
+                + "&query=select j from Job j where j.status = 'NEW' order by j.id", -1)
+    .filter(body().isInstanceOf(Job.class))
+        .to("bean:jobService")
+        .to("jpa:com.example.Job?usePassedInEntityManager=true")
+    .end();
+----
+
+XML::
++
+[source,xml]
+----
+<route>
+    <from uri="jms:queue:startJob"/>
+    <transacted/>
+    <pollEnrich timeout="-1">
+        <constant>jpa:com.example.Job?skipLockedEntity=true&amp;maximumResults=1&amp;query=select j from Job j where j.status = 'NEW' order by j.id</constant>
+    </pollEnrich>
+    <filter>
+        <simple>${body} is 'com.example.Job'</simple>
+        <to uri="bean:jobService"/>
+        <to uri="jpa:com.example.Job?usePassedInEntityManager=true"/>
+    </filter>
+</route>
+----
+
+YAML::
++
+[source,yaml]
+----
+- route:
+    from:
+      uri: jms:queue:startJob
+      steps:
+        - transacted: {}
+        - pollEnrich:
+            timeout: "-1"
+            expression:
+              constant:
+                expression: "jpa:com.example.Job?skipLockedEntity=true&maximumResults=1&query=select j from Job j where j.status = 'NEW' order by j.id"
+        - filter:
+            expression:
+              simple:
+                expression: "${body} is 'com.example.Job'"
+            steps:
+              - to:
+                  uri: bean:jobService
+              - to:
+                  uri: jpa:com.example.Job
+                  parameters:
+                    usePassedInEntityManager: true
+----
+====
+
+The filter leaves out the empty list, when there is no new job that is free.
+
+Limits of the JPA providers with `pollEnrich`:
+
+* Hibernate cannot lock an entity with joined inheritance, or a query with an outer join, with `skipLockedEntity=true`: the
+query fails. On H2, it does not skip a locked entity with `PESSIMISTIC_READ`, and waits for it. On MySQL, it does not apply
+`lockTimeout` to a query.
+* EclipseLink cannot lock the root entity of a joined inheritance on PostgreSQL: it reads the tables of the subclasses with
+an outer join, which PostgreSQL cannot lock.
+* OpenJPA has no `SKIP LOCKED`, and only gets the `jakarta.persistence.lock.timeout` hint, which it does not apply to a lock
+on H2: the query waits for the lock.
 
 [summary="Set entityManagerFactory on JpaComponent; auto lookup from the registry unless ambiguous; each endpoint creates its own otherwise",summary-hash=4a542302]
 === Configuring EntityManagerFactory

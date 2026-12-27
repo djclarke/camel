@@ -168,7 +168,8 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
                             + "database supports it: an entity that another transaction holds, or that is no longer "
                             + "in the database, is skipped, and the poll goes on, also on PostgreSQL. Otherwise the "
                             + "consumer gives the lock the timeout 0 (NOWAIT, if the JPA provider applies it), and a "
-                            + "lock that fails is handled as one that times out with lockTimeout.")
+                            + "lock that fails is handled as one that times out with lockTimeout. The polling consumer "
+                            + "(pollEnrich) leaves the locked entities out of the result of its query in the same way.")
     private boolean skipLockedEntity;
     @UriParam(label = "consumer", defaultValue = "0", javaType = "java.time.Duration",
               description = "How long the consumer waits for the lock of an entity (see consumeLockEntity) that "
@@ -181,8 +182,9 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
                             + "PostgreSQL is until the other transaction ends. With Hibernate on PostgreSQL a lock that times out "
                             + "rolls back the poll: the entities that the poll routed before the locked one are "
                             + "routed again by each poll, for as long as the other transaction holds the lock, so the "
-                            + "route must be idempotent. Not used with skipLockedEntity. The value is in millis, and "
-                            + "must not be negative.")
+                            + "route must be idempotent. The query of the polling consumer (pollEnrich) fails when a "
+                            + "lock times out. Not used with skipLockedEntity. The value is in millis, and must not be "
+                            + "negative.")
     private long lockTimeout;
     @UriParam(label = "consumer",
               description = "A custom DeleteHandler that the consumer calls for each entity it has routed successfully, "
@@ -294,6 +296,8 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
         consumer.setLockModeType(getLockModeType());
         consumer.setParameters(getParameters());
         consumer.setResultClass(getResultClass());
+        consumer.setSkipLockedEntity(isSkipLockedEntity());
+        consumer.setLockTimeout(getLockTimeout());
         return consumer;
     }
 
@@ -623,7 +627,8 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
      * consumer locks the entity with SKIP LOCKED, where the database supports it: an entity that another transaction
      * holds, or that is no longer in the database, is skipped, and the poll goes on, also on PostgreSQL. Otherwise the
      * consumer gives the lock the timeout 0 (NOWAIT, if the JPA provider applies it), and a lock that fails is handled
-     * as one that times out with lockTimeout.
+     * as one that times out with lockTimeout. The polling consumer (pollEnrich) leaves the locked entities out of the
+     * result of its query in the same way.
      */
     public void setSkipLockedEntity(boolean skipLockedEntity) {
         this.skipLockedEntity = skipLockedEntity;
@@ -641,8 +646,9 @@ public class JpaEndpoint extends ScheduledPollEndpoint {
      * whose lock times out, also on PostgreSQL. The default 0 sets no timeout: the lock waits as long as the database
      * lets it, which on PostgreSQL is until the other transaction ends. With Hibernate on PostgreSQL a lock that times
      * out rolls back the poll: the entities that the poll routed before the locked one are routed again by each poll,
-     * for as long as the other transaction holds the lock, so the route must be idempotent. Not used with
-     * skipLockedEntity. The value is in millis, and must not be negative.
+     * for as long as the other transaction holds the lock, so the route must be idempotent. The query of the polling
+     * consumer (pollEnrich) fails when a lock times out. Not used with skipLockedEntity. The value is in millis, and
+     * must not be negative.
      */
     public void setLockTimeout(long lockTimeout) {
         this.lockTimeout = lockTimeout;
