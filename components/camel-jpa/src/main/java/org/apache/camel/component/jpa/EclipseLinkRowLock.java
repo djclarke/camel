@@ -24,23 +24,32 @@ import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceException;
 import jakarta.persistence.PessimisticLockException;
+import jakarta.persistence.Query;
 
 import org.eclipse.persistence.descriptors.ClassDescriptor;
 import org.eclipse.persistence.internal.databaseaccess.DatabasePlatform;
+import org.eclipse.persistence.internal.expressions.ExpressionSQLPrinter;
+import org.eclipse.persistence.internal.expressions.ForUpdateOfClause;
+import org.eclipse.persistence.internal.expressions.SQLSelectStatement;
 import org.eclipse.persistence.internal.helper.DatabaseField;
 import org.eclipse.persistence.internal.identitymaps.CacheId;
 import org.eclipse.persistence.jpa.JpaEntityManager;
+import org.eclipse.persistence.jpa.JpaQuery;
+import org.eclipse.persistence.queries.ObjectBuildingQuery;
+import org.eclipse.persistence.queries.ObjectLevelReadQuery;
 import org.eclipse.persistence.sessions.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Locks the row of an entity for EclipseLink, before the consumer locks the entity with the EntityManager.
+ * Locks the row of an entity for EclipseLink, before the consumer locks the entity with the EntityManager, and the rows
+ * of the query of the polling consumer.
  * <p/>
  * EclipseLink has no SKIP LOCKED, applies a lock timeout only on Oracle, and marks the transaction rollback only when
  * NOWAIT, or a timeout on most databases, fails a lock. So this selects the primary key of the row for update with
@@ -51,6 +60,9 @@ import org.slf4j.LoggerFactory;
  * provider.
  */
 final class EclipseLinkRowLock {
+
+    private static final String SELECT_FOR_UPDATE = " FOR UPDATE";
+    private static final String SKIP_LOCKED = " SKIP LOCKED";
 
     private static final Logger LOG = LoggerFactory.getLogger(EclipseLinkRowLock.class);
 
@@ -67,8 +79,59 @@ final class EclipseLinkRowLock {
             if (!db.skipLocked) {
                 return true;
             }
-            return select.lock(connection, " FOR UPDATE SKIP LOCKED");
+            return select.lock(connection, SELECT_FOR_UPDATE + SKIP_LOCKED);
         });
+    }
+
+    /**
+     * Makes the query lock its rows with SKIP LOCKED, so it returns only the rows whose lock no other transaction
+     * holds.
+     *
+     * @return false if this is not supported on the database. The query is then not changed.
+     */
+    boolean lockSkipLocked(Query query, EntityManager entityManager) {
+        JpaQuery<?> jpaQuery = query.unwrap(JpaQuery.class);
+        if (!(jpaQuery.getDatabaseQuery() instanceof ObjectLevelReadQuery)
+                || !callWithConnection(entityManager, (connection, db) -> db.skipLocked)) {
+            return false;
+        }
+        String limit = "";
+        int maxResults = query.getMaxResults();
+        if (database.product == Product.H2 && maxResults > 0 && maxResults < Integer.MAX_VALUE) {
+            // EclipseLink adds the LIMIT after the clause, which H2 rejects with SKIP LOCKED: so it is in the clause
+            limit = " LIMIT " + maxResults;
+            query.setMaxResults(Integer.MAX_VALUE);
+        }
+        // EclipseLink shares the query with the other EntityManagers
+        ObjectLevelReadQuery databaseQuery = (ObjectLevelReadQuery) jpaQuery.getDatabaseQuery().clone();
+        // resets the state of an execution without a lock
+        databaseQuery.setLockMode(ObjectBuildingQuery.LOCK);
+        SkipLockedClause clause = new SkipLockedClause(limit);
+        clause.addLockedExpression(databaseQuery.getExpressionBuilder());
+        databaseQuery.setLockingClause(clause);
+        jpaQuery.setDatabaseQuery(databaseQuery);
+        return true;
+    }
+
+    /**
+     * Runs a query that locks its rows, and that waits for at most the timeout for a lock that another transaction
+     * holds, on the databases where EclipseLink does not apply the timeout of the query.
+     */
+    <T> T queryWithTimeout(EntityManager entityManager, int timeoutMillis, Supplier<T> query) {
+        // an exception of the query is not one of the function
+        RuntimeException[] failure = new RuntimeException[1];
+        T answer = callWithConnection(entityManager, (connection, db) -> {
+            try {
+                return withLockTimeout(connection, db.product, timeoutMillis, query::get);
+            } catch (PersistenceException e) {
+                failure[0] = e;
+                return null;
+            }
+        });
+        if (failure[0] != null) {
+            throw failure[0];
+        }
+        return answer;
     }
 
     /**
@@ -79,9 +142,8 @@ final class EclipseLinkRowLock {
      */
     boolean lockWithTimeout(Object entity, EntityManager entityManager, int timeoutMillis) {
         return lock(entity, entityManager, (connection, db, select) -> switch (db.product) {
-            case H2 -> lockWithTimeoutH2(connection, select, timeoutMillis);
+            case H2, MYSQL -> lockWithTimeout(connection, db.product, select, timeoutMillis);
             case POSTGRESQL -> lockWithTimeoutPostgres(connection, select, timeoutMillis);
-            case MYSQL -> lockWithTimeoutMySql(connection, select, timeoutMillis);
             // EclipseLink applies the timeout on Oracle, and does not on the others
             default -> true;
         });
@@ -93,33 +155,38 @@ final class EclipseLinkRowLock {
             return true;
         }
         try {
-            // an exception of the function marks the transaction rollback only
-            return entityManager.<Connection, Boolean> callWithConnection(connection -> {
-                if (database == null) {
-                    database = Database.of(connection.getMetaData());
-                    LOG.debug("Locking rows on {}", database);
-                }
-                return action.lock(connection, database, select);
-            });
+            return callWithConnection(entityManager, (connection, db) -> action.lock(connection, db, select));
         } catch (PersistenceException e) {
             throw new PessimisticLockException("Cannot lock the row of the entity: " + e.getMessage(), e);
         }
     }
 
-    private static boolean lockWithTimeoutH2(Connection connection, RowSelect select, int timeoutMillis)
+    private <T> T callWithConnection(EntityManager entityManager, ConnectionAction<T> action) {
+        // an exception of the function marks the transaction rollback only
+        return entityManager.<Connection, T> callWithConnection(connection -> {
+            if (database == null) {
+                database = Database.of(connection.getMetaData());
+                LOG.debug("Locking rows on {}", database);
+            }
+            return action.apply(connection, database);
+        });
+    }
+
+    private static boolean lockWithTimeout(Connection connection, Product product, RowSelect select, int timeoutMillis)
             throws SQLException {
-        int previous = queryInt(connection, "CALL LOCK_TIMEOUT()");
-        execute(connection, "SET LOCK_TIMEOUT " + timeoutMillis);
         try {
-            return select.lock(connection, " FOR UPDATE");
+            return withLockTimeout(connection, product, timeoutMillis, () -> select.lock(connection, SELECT_FOR_UPDATE));
         } catch (SQLException e) {
-            if (e.getErrorCode() == 50200) {
-                // LOCK_TIMEOUT_1: only the statement failed
+            // only the statement failed
+            if (product == Product.H2 && e.getErrorCode() == 50200) {
+                // LOCK_TIMEOUT_1
+                return false;
+            } else if (product == Product.MYSQL && e.getErrorCode() == 1205
+                    && queryInt(connection, "SELECT @@GLOBAL.innodb_rollback_on_timeout") == 0) {
+                // ER_LOCK_WAIT_TIMEOUT, unless the server is configured to roll back
                 return false;
             }
             throw e;
-        } finally {
-            execute(connection, "SET LOCK_TIMEOUT " + previous);
         }
     }
 
@@ -128,10 +195,8 @@ final class EclipseLinkRowLock {
         // a failed statement aborts the transaction, unless it is rolled back to a savepoint
         Savepoint savepoint = connection.setSavepoint();
         try {
-            String previous = queryString(connection, "SELECT current_setting('lock_timeout')");
-            execute(connection, "SET LOCAL lock_timeout = " + timeoutMillis);
-            boolean locked = select.lock(connection, " FOR UPDATE");
-            execute(connection, "SET LOCAL lock_timeout = '" + previous + "'");
+            boolean locked = withLockTimeout(connection, Product.POSTGRESQL, timeoutMillis,
+                    () -> select.lock(connection, SELECT_FOR_UPDATE));
             connection.releaseSavepoint(savepoint);
             return locked;
         } catch (SQLException e) {
@@ -144,22 +209,43 @@ final class EclipseLinkRowLock {
         }
     }
 
-    private static boolean lockWithTimeoutMySql(Connection connection, RowSelect select, int timeoutMillis)
+    /**
+     * Runs the work with the lock timeout of the database set for the connection, and restores it.
+     */
+    private static <T> T withLockTimeout(Connection connection, Product product, int timeoutMillis, SqlWork<T> work)
             throws SQLException {
-        int previous = queryInt(connection, "SELECT @@SESSION.innodb_lock_wait_timeout");
-        // in seconds, 1 at least
-        long seconds = Math.max(1, (timeoutMillis + 999L) / 1000);
-        execute(connection, "SET SESSION innodb_lock_wait_timeout = " + seconds);
-        try {
-            return select.lock(connection, " FOR UPDATE");
-        } catch (SQLException e) {
-            // ER_LOCK_WAIT_TIMEOUT: only the statement failed, unless the server is configured to roll back
-            if (e.getErrorCode() == 1205 && queryInt(connection, "SELECT @@GLOBAL.innodb_rollback_on_timeout") == 0) {
-                return false;
+        switch (product) {
+            case H2 -> {
+                int previous = queryInt(connection, "CALL LOCK_TIMEOUT()");
+                execute(connection, "SET LOCK_TIMEOUT " + timeoutMillis);
+                try {
+                    return work.run();
+                } finally {
+                    execute(connection, "SET LOCK_TIMEOUT " + previous);
+                }
             }
-            throw e;
-        } finally {
-            execute(connection, "SET SESSION innodb_lock_wait_timeout = " + previous);
+            case MYSQL -> {
+                int previous = queryInt(connection, "SELECT @@SESSION.innodb_lock_wait_timeout");
+                // in seconds, 1 at least
+                long seconds = Math.max(1, (timeoutMillis + 999L) / 1000);
+                execute(connection, "SET SESSION innodb_lock_wait_timeout = " + seconds);
+                try {
+                    return work.run();
+                } finally {
+                    execute(connection, "SET SESSION innodb_lock_wait_timeout = " + previous);
+                }
+            }
+            case POSTGRESQL -> {
+                String previous = queryString(connection, "SELECT current_setting('lock_timeout')");
+                execute(connection, "SET LOCAL lock_timeout = " + timeoutMillis);
+                T answer = work.run();
+                // not after a failure: the transaction is aborted, and its rollback restores it
+                execute(connection, "SET LOCAL lock_timeout = '" + previous + "'");
+                return answer;
+            }
+            default -> {
+                return work.run();
+            }
         }
     }
 
@@ -184,6 +270,34 @@ final class EclipseLinkRowLock {
     @FunctionalInterface
     private interface LockAction {
         boolean lock(Connection connection, Database database, RowSelect select) throws SQLException;
+    }
+
+    @FunctionalInterface
+    private interface ConnectionAction<T> {
+        T apply(Connection connection, Database database) throws SQLException;
+    }
+
+    @FunctionalInterface
+    private interface SqlWork<T> {
+        T run() throws SQLException;
+    }
+
+    /**
+     * The FOR UPDATE clause of a query with SKIP LOCKED, which EclipseLink does not have.
+     */
+    private static final class SkipLockedClause extends ForUpdateOfClause {
+
+        private final String limit;
+
+        SkipLockedClause(String limit) {
+            this.limit = limit;
+            setLockMode(ObjectBuildingQuery.LOCK);
+        }
+
+        @Override
+        public void printSQL(ExpressionSQLPrinter printer, SQLSelectStatement statement) {
+            printer.printString(limit + SELECT_FOR_UPDATE + SKIP_LOCKED);
+        }
     }
 
     private enum Product {

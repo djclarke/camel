@@ -3548,6 +3548,21 @@ An entity that another consumer has deleted since the poll listed it is skipped 
 `OptimisticLockException`, and the poll was rolled back. Other JPA providers, and the optimistic lock modes, are not
 affected.
 
+=== camel-jpa - pollEnrich uses skipLockedEntity and lockTimeout
+
+[.upgrade-impact-behavior]#Behavior change#
+
+The polling consumer (`pollEnrich`, or `receive` of a `ConsumerTemplate`) now uses `skipLockedEntity` and `lockTimeout`
+with a pessimistic `lockModeType` (the default `PESSIMISTIC_WRITE`). Before, it ignored both, and waited for a locked
+entity as long as the database let it:
+
+* With `skipLockedEntity=true` and Hibernate or EclipseLink, the query leaves out the entities that another transaction
+holds, also with the timeout 0. With Hibernate, the query now fails for an entity with joined inheritance, which
+Hibernate cannot lock in the query.
+* With `lockTimeout`, the query fails when it does not get a lock in time.
+
+Remove these options from the endpoint URI to keep the old behavior.
+
 === camel-jslt - the CamelJsltString header is removed after use
 
 [.upgrade-impact-behavior]#Behavior change#

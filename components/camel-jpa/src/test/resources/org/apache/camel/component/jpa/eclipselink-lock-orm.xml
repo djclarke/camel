@@ -23,8 +23,7 @@
                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                  xsi:schemaLocation="https://jakarta.ee/xml/ns/persistence/orm https://jakarta.ee/xml/ns/persistence/orm/orm_3_1.xsd"
                  version="3.1">
-    <package>org.apache.camel.component.jpa</package>
-    <entity class="EclipseLinkLockTestSupport$LockItem" name="LockItem" access="FIELD">
+    <entity class="org.apache.camel.component.jpa.EclipseLinkLockTestSupport$LockItem" name="LockItem" access="FIELD">
         <table name="el_lock_item"/>
         <attributes>
             <id name="id"/>
@@ -32,22 +31,22 @@
             <version name="version"/>
         </attributes>
     </entity>
-    <entity class="EclipseLinkLockTestSupport$ParentItem" name="ParentItem" access="FIELD">
+    <entity class="org.apache.camel.component.jpa.EclipseLinkLockTestSupport$ParentItem" name="ParentItem" access="FIELD">
         <table name="el_parent_item"/>
         <inheritance strategy="JOINED"/>
         <attributes>
             <id name="id"/>
         </attributes>
     </entity>
-    <entity class="EclipseLinkLockTestSupport$ChildItem" name="ChildItem" access="FIELD">
+    <entity class="org.apache.camel.component.jpa.EclipseLinkLockTestSupport$ChildItem" name="ChildItem" access="FIELD">
         <table name="el_child_item"/>
         <attributes>
             <basic name="note"/>
         </attributes>
     </entity>
-    <entity class="EclipseLinkLockTestSupport$CompositeItem" name="CompositeItem" access="FIELD">
+    <entity class="org.apache.camel.component.jpa.EclipseLinkLockTestSupport$CompositeItem" name="CompositeItem" access="FIELD">
         <table name="el_composite_item"/>
-        <id-class class="EclipseLinkLockTestSupport$CompositeKey"/>
+        <id-class class="org.apache.camel.component.jpa.EclipseLinkLockTestSupport$CompositeKey"/>
         <attributes>
             <id name="region"/>
             <id name="number">

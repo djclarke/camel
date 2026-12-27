@@ -408,9 +408,10 @@ public interface JpaEndpointBuilderFactory {
          * transaction ends. With Hibernate on PostgreSQL a lock that times out
          * rolls back the poll: the entities that the poll routed before the
          * locked one are routed again by each poll, for as long as the other
-         * transaction holds the lock, so the route must be idempotent. Not used
-         * with skipLockedEntity. The value is in millis, and must not be
-         * negative.
+         * transaction holds the lock, so the route must be idempotent. The
+         * query of the polling consumer (pollEnrich) fails when a lock times
+         * out. Not used with skipLockedEntity. The value is in millis, and must
+         * not be negative.
          * 
          * The option is a: <code>long</code> type.
          * 
@@ -437,9 +438,10 @@ public interface JpaEndpointBuilderFactory {
          * transaction ends. With Hibernate on PostgreSQL a lock that times out
          * rolls back the poll: the entities that the poll routed before the
          * locked one are routed again by each poll, for as long as the other
-         * transaction holds the lock, so the route must be idempotent. Not used
-         * with skipLockedEntity. The value is in millis, and must not be
-         * negative.
+         * transaction holds the lock, so the route must be idempotent. The
+         * query of the polling consumer (pollEnrich) fails when a lock times
+         * out. Not used with skipLockedEntity. The value is in millis, and must
+         * not be negative.
          * 
          * The option will be converted to a <code>long</code> type.
          * 
@@ -560,7 +562,9 @@ public interface JpaEndpointBuilderFactory {
          * or that is no longer in the database, is skipped, and the poll goes
          * on, also on PostgreSQL. Otherwise the consumer gives the lock the
          * timeout 0 (NOWAIT, if the JPA provider applies it), and a lock that
-         * fails is handled as one that times out with lockTimeout.
+         * fails is handled as one that times out with lockTimeout. The
+         * polling consumer (pollEnrich) leaves the locked entities out of the
+         * result of its query in the same way.
          * 
          * The option is a: <code>boolean</code> type.
          * 
@@ -583,7 +587,9 @@ public interface JpaEndpointBuilderFactory {
          * or that is no longer in the database, is skipped, and the poll goes
          * on, also on PostgreSQL. Otherwise the consumer gives the lock the
          * timeout 0 (NOWAIT, if the JPA provider applies it), and a lock that
-         * fails is handled as one that times out with lockTimeout.
+         * fails is handled as one that times out with lockTimeout. The
+         * polling consumer (pollEnrich) leaves the locked entities out of the
+         * result of its query in the same way.
          * 
          * The option will be converted to a <code>boolean</code> type.
          * 

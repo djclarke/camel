@@ -53,17 +53,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.orm.jpa.SharedEntityManagerCreator;
 
+import static org.apache.camel.component.jpa.JpaProvider.LOCK_TIMEOUT;
+import static org.apache.camel.component.jpa.JpaProvider.SKIP_LOCKED;
+import static org.apache.camel.component.jpa.JpaProvider.isPessimistic;
+import static org.apache.camel.component.jpa.JpaProvider.toLockTimeoutHint;
+
 public class JpaConsumer extends ScheduledBatchPollingConsumer {
 
     private static final Logger LOG = LoggerFactory.getLogger(JpaConsumer.class);
 
-    private static final String LOCK_TIMEOUT = "jakarta.persistence.lock.timeout";
-    // the lock timeout that Hibernate takes as SKIP LOCKED (org.hibernate.Timeouts.SKIP_LOCKED_MILLI): the JPA
-    // specification has no such value, OpenJPA rejects it, and EclipseLink takes it as a wait time (it has no SKIP LOCKED,
-    // see EclipseLinkRowLock)
-    private static final int SKIP_LOCKED = -2;
-    private static final String HIBERNATE_SESSION = "org.hibernate.Session";
-    private static final String ECLIPSELINK_ENTITY_MANAGER = "org.eclipse.persistence.jpa.JpaEntityManager";
     private static final Map<String, Object> NOWAIT;
     private final EntityManagerFactory entityManagerFactory;
     private final TransactionStrategy transactionStrategy;
@@ -90,12 +88,6 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
         NOWAIT = new HashMap<>();
         // an int of millis, like the hint given with lockTimeout
         NOWAIT.put(LOCK_TIMEOUT, 0);
-    }
-
-    private enum JpaProvider {
-        HIBERNATE,
-        ECLIPSELINK,
-        OTHER
     }
 
     private static final class DataHolder {
@@ -448,8 +440,7 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
                 // holds
                 entityManager.lock(entity, lockModeType, NOWAIT);
             } else if (lockTimeout > 0) {
-                // the JPA hint is an int of millis
-                int millis = (int) Math.min(lockTimeout, Integer.MAX_VALUE);
+                int millis = toLockTimeoutHint(lockTimeout);
                 if (isPessimistic(lockModeType) && getJpaProvider(entityManager) == JpaProvider.ECLIPSELINK
                         && !getEclipseLinkRowLock().lockWithTimeout(entity, entityManager, millis)) {
                     LOG.debug("Skipping entity whose lock timed out, or no longer in the database: {}", entity);
@@ -482,7 +473,7 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
      * The entity type of the query result, the one of its class if there is one (and not of a super class), or null if
      * the result is not an entity.
      */
-    private static EntityType<?> findEntityType(Object result, EntityManager entityManager) {
+    static EntityType<?> findEntityType(Object result, EntityManager entityManager) {
         if (result == null) {
             return null;
         }
@@ -540,11 +531,6 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
                 .getResultList();
     }
 
-    private static boolean isPessimistic(LockModeType mode) {
-        return mode == LockModeType.PESSIMISTIC_READ || mode == LockModeType.PESSIMISTIC_WRITE
-                || mode == LockModeType.PESSIMISTIC_FORCE_INCREMENT;
-    }
-
     private EclipseLinkRowLock getEclipseLinkRowLock() {
         if (eclipseLinkRowLock == null) {
             eclipseLinkRowLock = new EclipseLinkRowLock();
@@ -552,49 +538,13 @@ public class JpaConsumer extends ScheduledBatchPollingConsumer {
         return eclipseLinkRowLock;
     }
 
-    /**
-     * The JPA provider, which decides how a row is locked with SKIP LOCKED or a timeout: Hibernate does it when given
-     * the lock timeout, EclipseLink needs {@link EclipseLinkRowLock}, and the others only get the lock timeout hint.
-     */
     private JpaProvider getJpaProvider(EntityManager entityManager) {
-        JpaProvider answer = jpaProvider;
-        if (answer == null) {
-            Object delegate;
-            try {
-                delegate = entityManager.getDelegate();
-            } catch (IllegalStateException | PersistenceException e) {
-                LOG.debug("Cannot tell which JPA provider is used, locking with the timeout hint: {}", e.getMessage(), e);
-                delegate = null;
-            }
-            if (delegate == null) {
-                // not known, such as with a closed EntityManager: lock with the hint this time, and check again the next
-                // time, instead of keeping it for the life of the consumer
-                return JpaProvider.OTHER;
-            }
-            if (isInstance(delegate, HIBERNATE_SESSION)) {
-                answer = JpaProvider.HIBERNATE;
-            } else if (isInstance(delegate, ECLIPSELINK_ENTITY_MANAGER)) {
-                answer = JpaProvider.ECLIPSELINK;
-            } else {
-                answer = JpaProvider.OTHER;
-            }
-            jpaProvider = answer;
-            LOG.debug("Locking entities for JPA provider {}", answer);
+        if (jpaProvider == null) {
+            // if it is not known, lock with the hint this time, and check again the next time, instead of keeping it for
+            // the life of the consumer
+            jpaProvider = JpaProvider.of(entityManager);
         }
-        return answer;
-    }
-
-    private static boolean isInstance(Object delegate, String className) {
-        ClassLoader classLoader = delegate.getClass().getClassLoader();
-        if (classLoader == null) {
-            return false;
-        }
-        try {
-            return Class.forName(className, false, classLoader).isInstance(delegate);
-        } catch (ClassNotFoundException | LinkageError e) {
-            // another JPA provider
-            return false;
-        }
+        return jpaProvider == null ? JpaProvider.OTHER : jpaProvider;
     }
 
     protected QueryFactory createQueryFactory() {
